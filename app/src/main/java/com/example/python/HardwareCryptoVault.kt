@@ -25,6 +25,9 @@ internal object HardwareCryptoVault {
   private const val VAULT_FORMAT_VERSION = 1
 
   @Volatile
+  private var cachedHardwareKey: SecretKey? = null
+
+  @Volatile
   private var robolectricTestKey: SecretKey? = null
 
   private fun isRobolectricHost(): Boolean {
@@ -47,11 +50,15 @@ internal object HardwareCryptoVault {
 
   @Synchronized
   private fun getOrCreateKey(): SecretKey {
+    cachedHardwareKey?.let { return it }
     try {
       val ks = KeyStore.getInstance(ANDROID_KEYSTORE)
       ks.load(null)
       val existing = ks.getKey(KEY_ALIAS, null) as? SecretKey
-      if (existing != null) return existing
+      if (existing != null) {
+        cachedHardwareKey = existing
+        return existing
+      }
 
       val keyGen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
       val spec = KeyGenParameterSpec.Builder(
@@ -64,7 +71,9 @@ internal object HardwareCryptoVault {
         .setRandomizedEncryptionRequired(true)
         .build()
       keyGen.init(spec)
-      return keyGen.generateKey()
+      val created = keyGen.generateKey()
+      cachedHardwareKey = created
+      return created
     } catch (t: Throwable) {
       if (isRobolectricHost()) {
         val cached = robolectricTestKey

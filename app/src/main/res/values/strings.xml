@@ -141,4 +141,19 @@
     <string name="crack_lock_badge">PERMANENT SECURITY LOCK</string>
     <string name="crack_lock_title">Device Permanently Blocked</string>
     <string name="crack_lock_message">This app can no longer run on this device! Permanent security lock applied due to tampering, modification, or crack attempt.</string>
+    <string name="zip_decoder_button">ZIP Decode</string>
+    <string name="zip_decoder_title">Local ZIP Decoder</string>
+    <string name="zip_decoder_subtitle">Extract &amp; decode main.py / maine.py directly to Downloads</string>
+    <string name="zip_decoder_pick_button">Choose Local ZIP File</string>
+    <string name="zip_decoder_redecode_button">Decode Archive</string>
+    <string name="zip_decoder_password_label">Archive / Script Password (Optional)</string>
+    <string name="zip_decoder_password_hint">Enter password if ZIP or .py is locked…</string>
+    <string name="zip_decoder_autosave_title">Auto-save to Downloads</string>
+    <string name="zip_decoder_autosave_subtitle">Automatically save decoded main.py / maine.py into Downloads/</string>
+    <string name="zip_decoder_save_downloads">Save to Downloads</string>
+    <string name="zip_decoder_save_as">Save As…</string>
+    <string name="zip_decoder_copy">Copy</string>
+    <string name="zip_decoder_copied">Decoded script copied to clipboard</string>
+    <string name="cd_zip_decoder">Open Local ZIP Decoder</string>
+    <string name="cd_back">Go back</string>
 </resources>

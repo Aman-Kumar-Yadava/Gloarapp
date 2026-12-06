@@ -197,9 +197,9 @@ fun PyRunnerScreen() {
 
   LaunchedEffect(Unit) {
     val act = context.findActivity()
-    IntegrityGuard.verifyOrExit(context, act)
-    kotlinx.coroutines.delay(650L)
-    IntegrityGuard.verifyOrExit(context, act)
+    IntegrityGuard.verifyOrExitAsync(context, act)
+    kotlinx.coroutines.delay(1_200L)
+    IntegrityGuard.verifyOrExitAsync(context, act)
   }
 
   val overlaySettingsLauncher =
@@ -219,7 +219,7 @@ fun PyRunnerScreen() {
     val observer = LifecycleEventObserver { _, event ->
       when (event) {
         Lifecycle.Event.ON_RESUME -> {
-          IntegrityGuard.verifyOrExit(context, context.findActivity())
+          IntegrityGuard.verifyOrExitAsync(context, context.findActivity())
           viewModel.refreshOverlayPermission()
           viewModel.checkPendingGoogleLogin()
           viewModel.onAppForegrounded()
@@ -355,17 +355,7 @@ fun PyRunnerScreen() {
     }
   }
 
-  state.updateTelegramUrl?.let { updateUrl ->
-    val allowDismiss = state.globalConfig.allowDismissUpdate || state.vipState.isAdmin
-    PremiumUpdateDialog(
-      updateUrl = updateUrl,
-      customTitle = state.globalConfig.forceUpdateTitle,
-      allowDismiss = allowDismiss,
-      neonEdgeBrush = neonEdgeBrush,
-      onOpenLink = { openSafeExternalUrl(updateUrl) },
-      onDismiss = viewModel::dismissUpdatePrompt,
-    )
-  }
+  // Update overlay disabled by configuration.
 
   if (showVipDialog) {
     VipAccessDialog(
@@ -663,6 +653,23 @@ fun PyRunnerScreen() {
     return
   }
 
+  if (state.showZipDecoderScreen) {
+    ZipDecoderScreen(
+      state = state.zipDecoderState,
+      neonEdgeBrush = neonEdgeBrush,
+      onPickLocalZip = viewModel::onLocalZipUriPicked,
+      onPasswordChange = viewModel::updateZipDecoderPassword,
+      onToggleAutoSave = viewModel::toggleZipDecoderAutoSave,
+      onReDecode = viewModel::reDecodeCurrentZip,
+      onSelectEntry = viewModel::selectDecodedZipEntry,
+      onSaveToDownloads = viewModel::saveDecodedScriptToDownloads,
+      onWriteToSafUri = viewModel::writeDecodedScriptToSafUri,
+      onClear = viewModel::clearZipDecoder,
+      onBack = viewModel::closeZipDecoderScreen,
+    )
+    return
+  }
+
   Box(modifier = Modifier.fillMaxSize()) {
   Scaffold(
     modifier = Modifier.fillMaxSize(),
@@ -785,6 +792,7 @@ fun PyRunnerScreen() {
               showVipDialog = true
             },
             onLoginOrAdminClick = viewModel::onHeaderLoginClicked,
+            onZipDecoderClick = viewModel::openZipDecoderScreen,
           )
 
           AnimatedVisibility(visible = state.globalConfig.announcement.isNotBlank()) {
@@ -941,6 +949,7 @@ fun PyRunnerScreen() {
               onQuickInput = viewModel::sendQuickInput,
               onClearConsole = viewModel::clearConsole,
               onFloatClick = onFloatingButtonClick,
+              onZipDecoderClick = viewModel::openZipDecoderScreen,
             )
           }
 
@@ -1478,6 +1487,7 @@ private fun CyberHeaderStrip(
   lightingMultiplier: Float,
   onVipClick: () -> Unit,
   onLoginOrAdminClick: () -> Unit,
+  onZipDecoderClick: () -> Unit,
 ) {
   val isVip = state.vipState.vipActive
   val isAdmin = state.vipState.isAdmin
@@ -1630,6 +1640,36 @@ private fun CyberHeaderStrip(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(3.dp),
       ) {
+        Surface(
+          onClick = onZipDecoderClick,
+          shape = RoundedCornerShape(999.dp),
+          color = ElectricCyan.copy(alpha = 0.14f),
+          border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.7f)),
+          modifier = Modifier.testTag("header_zip_decoder_button"),
+        ) {
+          Row(
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
+          ) {
+            Icon(
+              imageVector = AppIcons.FolderOpen,
+              contentDescription = stringResource(R.string.cd_zip_decoder),
+              tint = ElectricCyan,
+              modifier = Modifier.size(11.dp),
+            )
+            Text(
+              text = "ZIP",
+              style = MaterialTheme.typography.labelSmall.copy(
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Bold,
+              ),
+              color = ElectricCyan,
+              maxLines = 1,
+            )
+          }
+        }
+
         Surface(
           onClick = onLoginOrAdminClick,
           enabled = !state.isAdminAuthInProgress,
@@ -1806,6 +1846,7 @@ private fun VipUltraCommandDeck(
   onQuickInput: (String) -> Unit,
   onClearConsole: () -> Unit,
   onFloatClick: () -> Unit,
+  onZipDecoderClick: () -> Unit,
 ) {
   Surface(
     color = ObsidianGoldGlass,
@@ -1941,6 +1982,12 @@ private fun VipUltraCommandDeck(
             icon = AppIcons.CleaningServices,
             enabled = true,
             onClick = onClearConsole,
+          )
+          VipMacroPill(
+            label = stringResource(R.string.zip_decoder_button),
+            icon = AppIcons.FolderOpen,
+            enabled = true,
+            onClick = onZipDecoderClick,
           )
           if (allowFloatingWindow) {
             VipMacroPill(

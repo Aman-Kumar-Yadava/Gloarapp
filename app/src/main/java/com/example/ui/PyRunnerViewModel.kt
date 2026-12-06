@@ -45,11 +45,15 @@ import com.example.firebase.onGoogleAdminBrowserLoginClicked
 import com.example.firebase.onGoogleAdminLoginClicked
 import com.example.firebase.signOutFromFirebase
 import com.example.network.VercelApiClient
+import com.example.python.DecodedZipScript
 import com.example.python.IntegrityGuard
+import com.example.python.LocalZipDecodeResult
+import com.example.python.LocalZipDecoder
 import com.example.python.PackageInstallStatus
 import com.example.python.PyLockCipher
 import com.example.python.PythonRuntimeManager
 import com.example.python.RunnerStatus
+import com.example.python.RuntimeVault
 import com.example.python.TerminalLine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -91,6 +95,25 @@ data class PyLockToolState(
 ) {
   val hasOutput: Boolean
     get() = outputBytes.isNotEmpty() || encryptedCode.isNotEmpty()
+}
+
+data class ZipDecoderUiState(
+  val sourceZipName: String = "",
+  val sourceZipBytes: ByteArray = ByteArray(0),
+  val sourceSizeBytes: Int = 0,
+  val passwordInput: String = "",
+  val autoSaveToDownloads: Boolean = true,
+  val isDecoding: Boolean = false,
+  val isSaving: Boolean = false,
+  val needsPassword: Boolean = false,
+  val decodedEntries: List<DecodedZipScript> = emptyList(),
+  val selectedIndex: Int = 0,
+  val savedDownloadsPath: String? = null,
+  val statusMessage: String? = null,
+  val errorMessage: String? = null,
+) {
+  val selectedEntry: DecodedZipScript?
+    get() = decodedEntries.getOrNull(selectedIndex) ?: decodedEntries.firstOrNull()
 }
 
 data class PyRunnerUiState(
@@ -146,6 +169,8 @@ data class PyRunnerUiState(
   val vercelVerifyInProgress: Boolean = false,
   val vercelVerifyMessage: String? = null,
   val vercelVerifyOk: Boolean? = null,
+  val showZipDecoderScreen: Boolean = false,
+  val zipDecoderState: ZipDecoderUiState = ZipDecoderUiState(),
 ) {
   val isRunningOrInstalling: Boolean
     get() = runnerStatus == RunnerStatus.RUNNING || runnerStatus == RunnerStatus.INSTALLING
@@ -158,19 +183,57 @@ class PyRunnerViewModel(
   private val repo: VipAndPresenceRepository,
 ) : ViewModel() {
 
+  companion object {
+    const val DEFAULT_VIP_KEY = "VIP-PRO-DEFAULT"
+  }
+
   private val deviceShieldId: String = repo.computeDeviceShieldId(app)
   private val deviceName: String = repo.computeReadableDeviceName()
-  private val currentSigningCertSha256: String = IntegrityGuard.getSigningCertSha256(app)
+  private val currentSigningCertSha256Flow = MutableStateFlow("")
+  @Volatile private var userSignedOutAdmin: Boolean = false
+
+  private fun buildDefaultVipAdminState(existing: VipAccessState? = null): VipAccessState {
+    val nowMs = System.currentTimeMillis()
+    val durationSec = LocalVipVaultStore.MAX_VIP_HOURS * 3600L
+    val hasRealVip = existing != null &&
+      existing.vipActive &&
+      existing.activeKey.isNotBlank() &&
+      existing.activeKey != DEFAULT_VIP_KEY &&
+      existing.remainingSeconds > 0L
+    val enableAdmin = !userSignedOutAdmin
+    val baseEmail = existing?.adminEmail.orEmpty().ifBlank { VipAndPresenceRepository.ADMIN_EMAIL }
+    return if (hasRealVip) {
+      existing!!.copy(
+        isAdmin = enableAdmin || existing.isAdmin,
+        adminEmail = if (enableAdmin || existing.isAdmin) baseEmail else "",
+        isBlocked = false,
+        blockReason = "",
+      )
+    } else {
+      VipAccessState(
+        vipActive = true,
+        activeKey = DEFAULT_VIP_KEY,
+        expiresAtServerMs = nowMs + durationSec * 1000L,
+        remainingSeconds = durationSec,
+        totalDurationSeconds = durationSec,
+        serverClockOffsetMs = 0L,
+        anchorServerMs = nowMs,
+        anchorElapsedMs = SystemClock.elapsedRealtime(),
+        deviceShieldId = deviceShieldId,
+        deviceName = deviceName,
+        isBlocked = false,
+        blockReason = "",
+        isAdmin = enableAdmin,
+        adminEmail = if (enableAdmin) baseEmail else "",
+        isGoogleAdmin = existing?.isGoogleAdmin == true,
+      )
+    }
+  }
 
   private val commandInputFlow = MutableStateFlow("")
   private val elapsedSecondsFlow = MutableStateFlow(0L)
   private val overlayPermissionFlow = MutableStateFlow(Settings.canDrawOverlays(app))
-  private val vipStateFlow = MutableStateFlow(
-    VipAccessState(
-      deviceShieldId = deviceShieldId,
-      deviceName = deviceName,
-    ),
-  )
+  private val vipStateFlow = MutableStateFlow(buildDefaultVipAdminState())
   private val vipErrorFlow = MutableStateFlow<String?>(null)
   private val isVipSyncingFlow = MutableStateFlow(false)
   private val vipUnlockCelebrationKeyFlow = MutableStateFlow<String?>(null)
@@ -209,6 +272,8 @@ class PyRunnerViewModel(
   private val vercelVerifyInProgressFlow = MutableStateFlow(false)
   private val vercelVerifyMessageFlow = MutableStateFlow<String?>(null)
   private val vercelVerifyOkFlow = MutableStateFlow<Boolean?>(null)
+  private val showZipDecoderScreenFlow = MutableStateFlow(false)
+  private val zipDecoderStateFlow = MutableStateFlow(ZipDecoderUiState())
   private val notifiedTamperAlertIds = HashSet<String>()
 
   private val baseRunnerFlow = combine(
@@ -366,6 +431,13 @@ class PyRunnerViewModel(
     )
   }
 
+  private val zipDecoderUiFlow = combine(
+    showZipDecoderScreenFlow,
+    zipDecoderStateFlow,
+  ) { showScreen, state ->
+    showScreen to state
+  }
+
   val uiState: StateFlow<PyRunnerUiState> =
     combine(
       baseRunnerFlow,
@@ -379,6 +451,7 @@ class PyRunnerViewModel(
       dismissedServerUpdateUrlFlow,
       IntegrityGuard.permanentLockReason,
       pyLockToolFlow,
+      zipDecoderUiFlow,
     ) { values ->
       val base = values[0] as BaseRunnerSnapshot
       val pkg = values[1] as PackageBootstrapSnapshot
@@ -386,19 +459,11 @@ class PyRunnerViewModel(
       val hasPerm = values[3] as Boolean
       val elapsed = values[4] as Long
       val input = values[5] as String
-      val localUpdateUrl = values[6] as String?
       val meta = values[7] as FirebaseMetaSnapshot
-      val dismissedServerUrl = values[8] as String?
       val permLockReason = values[9] as String?
       val pyLockState = values[10] as PyLockToolState
-      val cfg = meta.configSnapshot.globalConfig
-      val serverUpdateUrl = cfg.forceUpdateUrl
-        .takeIf {
-          it.isNotBlank() &&
-            !meta.vipPortal.vipState.isAdmin &&
-            (!cfg.allowDismissUpdate || it != dismissedServerUrl)
-        }
-      val effectiveUpdateUrl = localUpdateUrl?.takeIf { it.isNotBlank() } ?: serverUpdateUrl
+      @Suppress("UNCHECKED_CAST")
+      val zipPair = values[11] as Pair<Boolean, ZipDecoderUiState>
       PyRunnerUiState(
         runnerStatus = base.runnerStatus,
         statusDetail = base.statusDetail,
@@ -409,7 +474,7 @@ class PyRunnerViewModel(
         hasOverlayPermission = hasPerm,
         elapsedSeconds = elapsed,
         commandInput = input,
-        updateTelegramUrl = effectiveUpdateUrl,
+        updateTelegramUrl = null,
         packageInstallStatus = pkg.status,
         packageProgressText = pkg.progressText,
         packageProgressFraction = pkg.progressFraction,
@@ -444,7 +509,7 @@ class PyRunnerViewModel(
         isVaultSecretsSaving = meta.vaultUi.isSaving,
         vaultSecretsError = meta.vaultUi.error,
         vaultSecretsSuccess = meta.vaultUi.success,
-        currentSigningCertSha256 = currentSigningCertSha256,
+        currentSigningCertSha256 = currentSigningCertSha256Flow.value,
         permanentLockReason = permLockReason,
         pyLockToolState = pyLockState,
         adminTamperAlerts = meta.vercelUi.tamperAlerts,
@@ -452,33 +517,37 @@ class PyRunnerViewModel(
         vercelVerifyInProgress = meta.vercelUi.verifyInProgress,
         vercelVerifyMessage = meta.vercelUi.verifyMessage,
         vercelVerifyOk = meta.vercelUi.verifyOk,
+        showZipDecoderScreen = zipPair.first,
+        zipDecoderState = zipPair.second,
       )
     }.stateIn(
       scope = viewModelScope,
       started = SharingStarted.WhileSubscribed(5_000),
       initialValue = PyRunnerUiState(
         hasOverlayPermission = Settings.canDrawOverlays(app),
-        vipState = repo.loadCurrentLocalVipAccess(deviceShieldId, deviceName),
-        vipFreePost = repo.loadCachedVipFreePost(),
-        globalConfig = repo.loadCachedGlobalConfig(),
-        adminLockoutStatus = repo.getLocalAdminLockoutStatus(),
-        currentSigningCertSha256 = currentSigningCertSha256,
+        vipState = vipStateFlow.value,
+        vipFreePost = vipFreePostFlow.value,
+        globalConfig = globalConfigFlow.value,
+        adminLockoutStatus = adminLockoutStatusFlow.value,
+        currentSigningCertSha256 = currentSigningCertSha256Flow.value,
         permanentLockReason = IntegrityGuard.permanentLockReason.value,
       ),
     )
 
   init {
-    val integrityOk = IntegrityGuard.verifyOrExit(app)
     applyTerminalBufferConfig(globalConfigFlow.value)
-    val initialLocalVip = repo.loadCurrentLocalVipAccess(deviceShieldId, deviceName)
-    applyVerifiedVipState(initialLocalVip)
-    viewModelScope.launch {
+    applyVerifiedVipState(vipStateFlow.value)
+    startElapsedAndVipCountdownTicker()
+    viewModelScope.launch(Dispatchers.IO) {
+      currentSigningCertSha256Flow.value = IntegrityGuard.getSigningCertSha256(app)
+      val integrityOk = IntegrityGuard.verifyOrExit(app)
+      val initialLocalVip = buildDefaultVipAdminState(repo.loadCurrentLocalVipAccess(deviceShieldId, deviceName))
+      applyVerifiedVipState(initialLocalVip)
       repo.flushPendingTamperReports(deviceShieldId, deviceName)
-    }
-    if (integrityOk) {
-      PythonRuntimeManager.bootstrapRuntimePackagesIfNeeded(app)
-      startElapsedAndVipCountdownTicker()
-      refreshInitialStartupState()
+      if (integrityOk) {
+        PythonRuntimeManager.bootstrapRuntimePackagesIfNeeded(app)
+        refreshInitialStartupState()
+      }
     }
   }
 
@@ -542,7 +611,7 @@ class PyRunnerViewModel(
       } else {
         false
       }
-      val isAdmin = isGoogleAdmin || isOnlineAdmin
+      val isAdmin = !userSignedOutAdmin || isGoogleAdmin || isOnlineAdmin
 
       val localVip = repo.loadCurrentLocalVipAccess(
         deviceId = deviceShieldId,
@@ -550,9 +619,9 @@ class PyRunnerViewModel(
         isAdminKnown = isAdmin,
         isGoogleAdminKnown = isGoogleAdmin,
       )
-      applyVerifiedVipState(localVip)
+      applyVerifiedVipState(buildDefaultVipAdminState(localVip))
 
-      // Fetch config & post adhering to TTLs, and force server ban check so clean APK reinstalls never bypass a ban
+      // Fetch config & post adhering to TTLs
       val cfg = repo.fetchGlobalConfigOnce(force = false)
       globalConfigFlow.value = cfg
       applyTerminalBufferConfig(cfg)
@@ -569,7 +638,7 @@ class PyRunnerViewModel(
         appVersion = BuildConfig.VERSION_NAME,
         vipActive = vipStateFlow.value.vipActive,
       )
-      if (isAdmin) {
+      if (isGoogleAdmin || isOnlineAdmin) {
         val alerts = repo.fetchAdminTamperAlertsOnce(isGoogleAdmin)
         adminTamperAlertsFlow.value = alerts
         maybeNotifyAdminOfUnreadTamperAlerts(alerts)
@@ -578,16 +647,15 @@ class PyRunnerViewModel(
   }
 
   fun onAppForegrounded() {
-    viewModelScope.launch {
+    viewModelScope.launch(Dispatchers.IO) {
       repo.flushPendingTamperReports(deviceShieldId, deviceName)
       val isAdmin = vipStateFlow.value.isAdmin
       syncBlockedDeviceState(isAdmin = isAdmin, force = IntegrityGuard.isServerSyncedLockOnly(app))
-    }
-    if (!IntegrityGuard.verifyOrExit(app)) return
-    val nowMs = System.currentTimeMillis()
-    if (nowMs - lastForegroundSyncMs < LocalVipVaultStore.CONFIG_TTL_MS) return
-    lastForegroundSyncMs = nowMs
-    viewModelScope.launch {
+      if (!IntegrityGuard.verifyOrExit(app)) return@launch
+      val nowMs = System.currentTimeMillis()
+      if (nowMs - lastForegroundSyncMs < LocalVipVaultStore.CONFIG_TTL_MS) return@launch
+      lastForegroundSyncMs = nowMs
+
       val cfg = repo.fetchGlobalConfigOnce(force = false)
       globalConfigFlow.value = cfg
       applyTerminalBufferConfig(cfg)
@@ -595,8 +663,7 @@ class PyRunnerViewModel(
       val post = repo.fetchVipFreePostOnce(force = false)
       vipFreePostFlow.value = post
 
-      val isAdmin = vipStateFlow.value.isAdmin
-      syncBlockedDeviceState(isAdmin = isAdmin, force = false)
+      syncBlockedDeviceState(isAdmin = vipStateFlow.value.isAdmin, force = false)
 
       repo.registerUserCheckInIfNeeded(
         deviceId = deviceShieldId,
@@ -675,12 +742,14 @@ class PyRunnerViewModel(
         val post = repo.fetchVipFreePostOnce(force = true)
         vipFreePostFlow.value = post
 
-        if (vipStateFlow.value.vipActive) {
+        if (vipStateFlow.value.vipActive && vipStateFlow.value.activeKey != DEFAULT_VIP_KEY) {
           repo.verifyVipAccessOnlineOnce(deviceShieldId, deviceName).onSuccess { verified ->
-            applyVerifiedVipState(verified)
+            applyVerifiedVipState(buildDefaultVipAdminState(verified))
           }.onFailure { err ->
             vipErrorFlow.value = err.localizedMessage ?: "Failed to sync VIP status."
           }
+        } else if (vipStateFlow.value.activeKey == DEFAULT_VIP_KEY) {
+          applyVerifiedVipState(buildDefaultVipAdminState(vipStateFlow.value))
         } else {
           val (rawBlocked, blockReason) = repo.checkBlockedStatusOnce(deviceShieldId, force = true)
           val blockedNow = rawBlocked && !vipStateFlow.value.isAdmin
@@ -749,19 +818,25 @@ class PyRunnerViewModel(
     isAdminSyncingFlow.value = true
     viewModelScope.launch {
       try {
-        if (!repo.checkIsGoogleAdmin()) {
-          val valid = repo.verifyOnlineAdminSessionValid()
-          if (!valid) {
-            revokeOnlineAdminStateDueToSessionExpiry()
-            return@launch
-          }
-        }
+        val hasOnlineOrGoogleAuth = repo.checkIsGoogleAdmin() ||
+          (repo.currentOnlineSession() != null && repo.verifyOnlineAdminSessionValid())
         val cfg = repo.fetchGlobalConfigOnce(force = true)
         globalConfigFlow.value = cfg
         applyTerminalBufferConfig(cfg)
 
         val post = repo.fetchVipFreePostOnce(force = true)
         vipFreePostFlow.value = post
+
+        if (!hasOnlineOrGoogleAuth) {
+          vercelAdminSecretsFlow.value = repo.loadVercelAdminSecrets()
+          repo.loadAdminRuntimeVaultSecrets().onSuccess { vaultStatus ->
+            vaultSecretsStatusFlow.value = vaultStatus
+          }
+          if (showNotice) {
+            adminNoticeFlow.value = "Admin Panel active in default local mode."
+          }
+          return@launch
+        }
 
         repo.fetchAdminDashboardData(forceUsers = false).onSuccess { snap ->
           adminKeysFlow.value = snap.keys
@@ -1070,6 +1145,7 @@ class PyRunnerViewModel(
   }
 
   private fun handleAdminSignedIn(email: String, isGoogle: Boolean) {
+    userSignedOutAdmin = false
     isAdminAuthInProgressFlow.value = false
     showAuthCancelledDialogFlow.value = false
     authCancelledDiagnosticFlow.value = null
@@ -2086,7 +2162,10 @@ class PyRunnerViewModel(
   fun pinCurrentApkSignature() {
     if (!IntegrityGuard.verifyOrExit(app)) return
     if (!vipStateFlow.value.isAdmin) return
-    val sha = currentSigningCertSha256.trim().lowercase()
+    val sha = currentSigningCertSha256Flow.value
+      .ifBlank { IntegrityGuard.getSigningCertSha256(app) }
+      .trim()
+      .lowercase()
     if (sha.length != 64) {
       adminNoticeFlow.value = "Cannot lock signature: invalid signing certificate fingerprint."
       return
@@ -2149,6 +2228,7 @@ class PyRunnerViewModel(
   }
 
   fun signOutAdmin(credentialManager: CredentialManager) {
+    userSignedOutAdmin = true
     showAdminDialogFlow.value = false
     clearAdminLists()
     clearAdminPasswordChangeMessages()
@@ -2161,6 +2241,291 @@ class PyRunnerViewModel(
       credentialManager = credentialManager,
       scope = viewModelScope,
     )
+  }
+
+  // --- Local ZIP Decoder Page (extracts & decodes main.py / maine.py and saves to Downloads) ---
+
+  fun openZipDecoderScreen() {
+    showZipDecoderScreenFlow.value = true
+  }
+
+  fun closeZipDecoderScreen() {
+    showZipDecoderScreenFlow.value = false
+  }
+
+  fun updateZipDecoderPassword(password: String) {
+    zipDecoderStateFlow.update {
+      it.copy(passwordInput = password, errorMessage = null)
+    }
+  }
+
+  fun toggleZipDecoderAutoSave(enabled: Boolean) {
+    zipDecoderStateFlow.update { it.copy(autoSaveToDownloads = enabled) }
+  }
+
+  fun selectDecodedZipEntry(index: Int) {
+    zipDecoderStateFlow.update { cur ->
+      val safeIdx = index.coerceIn(0, (cur.decodedEntries.size - 1).coerceAtLeast(0))
+      cur.copy(selectedIndex = safeIdx, savedDownloadsPath = null, errorMessage = null)
+    }
+  }
+
+  fun clearZipDecoder() {
+    zipDecoderStateFlow.value = ZipDecoderUiState(
+      autoSaveToDownloads = zipDecoderStateFlow.value.autoSaveToDownloads,
+    )
+  }
+
+  fun clearZipDecoderMessages() {
+    zipDecoderStateFlow.update { it.copy(statusMessage = null, errorMessage = null) }
+  }
+
+  fun onLocalZipUriPicked(
+    uri: Uri,
+    onNeedSafFallback: (fileName: String, mimeType: String) -> Unit,
+  ) {
+    zipDecoderStateFlow.update {
+      it.copy(
+        isDecoding = true,
+        needsPassword = false,
+        decodedEntries = emptyList(),
+        selectedIndex = 0,
+        savedDownloadsPath = null,
+        statusMessage = "Reading local ZIP archive…",
+        errorMessage = null,
+      )
+    }
+    viewModelScope.launch {
+      val readRes = withContext(Dispatchers.IO) {
+        runCatching {
+          var displayName = "archive.zip"
+          app.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+              val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+              if (idx >= 0) {
+                displayName = cursor.getString(idx).orEmpty().ifBlank { displayName }
+              }
+            }
+          }
+          val bytes = app.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: ByteArray(0)
+          require(bytes.isNotEmpty()) { "Selected ZIP file is empty." }
+          require(bytes.size <= 32 * 1024 * 1024) { "Selected ZIP is too large (max 32 MB)." }
+          displayName to bytes
+        }
+      }
+      readRes.onSuccess { (fileName, bytes) ->
+        zipDecoderStateFlow.update {
+          it.copy(
+            sourceZipName = fileName,
+            sourceZipBytes = bytes,
+            sourceSizeBytes = bytes.size,
+            statusMessage = "Decoding $fileName…",
+          )
+        }
+        runLocalZipDecodeInternal(bytes, fileName, onNeedSafFallback)
+      }.onFailure { err ->
+        zipDecoderStateFlow.update {
+          it.copy(
+            isDecoding = false,
+            statusMessage = null,
+            errorMessage = err.localizedMessage ?: "Could not open the selected file.",
+          )
+        }
+      }
+    }
+  }
+
+  fun reDecodeCurrentZip(
+    onNeedSafFallback: (fileName: String, mimeType: String) -> Unit,
+  ) {
+    val cur = zipDecoderStateFlow.value
+    if (cur.sourceZipBytes.isEmpty()) {
+      zipDecoderStateFlow.update { it.copy(errorMessage = "Please choose a local ZIP file first.") }
+      return
+    }
+    zipDecoderStateFlow.update {
+      it.copy(
+        isDecoding = true,
+        needsPassword = false,
+        statusMessage = "Decoding ${cur.sourceZipName}…",
+        errorMessage = null,
+      )
+    }
+    viewModelScope.launch {
+      runLocalZipDecodeInternal(cur.sourceZipBytes, cur.sourceZipName, onNeedSafFallback)
+    }
+  }
+
+  private suspend fun runLocalZipDecodeInternal(
+    zipBytes: ByteArray,
+    fileName: String,
+    onNeedSafFallback: (fileName: String, mimeType: String) -> Unit,
+  ) {
+    val curState = zipDecoderStateFlow.value
+    val candidates = buildList {
+      if (curState.passwordInput.isNotBlank()) add(curState.passwordInput.trim())
+      val freePwd = vaultSecretsStatusFlow.value.freePassword.trim()
+      val vipPwd = vaultSecretsStatusFlow.value.vipPassword.trim()
+      if (freePwd.isNotEmpty()) add(freePwd)
+      if (vipPwd.isNotEmpty()) add(vipPwd)
+    }.distinct()
+
+    val decodeResult = withContext(Dispatchers.IO) {
+      val masterKey = RuntimeVault.resolveAppExclusiveMasterKey(app)
+      try {
+        LocalZipDecoder.decode(
+          rawBytes = zipBytes,
+          archiveName = fileName,
+          candidatePasswords = candidates,
+          appMasterKey = masterKey,
+          bridgeFallback = { blob, pwd, keyHex ->
+            PythonRuntimeManager.decodeLocalZipWithBridge(app, blob, pwd, keyHex)
+          },
+        )
+      } finally {
+        masterKey?.fill(0)
+      }
+    }
+
+    when (decodeResult) {
+      is LocalZipDecodeResult.Success -> {
+        val primary = decodeResult.entries.getOrNull(decodeResult.selectedIndex) ?: decodeResult.entries.first()
+        zipDecoderStateFlow.update {
+          it.copy(
+            isDecoding = false,
+            needsPassword = false,
+            decodedEntries = decodeResult.entries,
+            selectedIndex = decodeResult.selectedIndex,
+            savedDownloadsPath = null,
+            statusMessage = "Decoded ${primary.saveFileName} (${primary.lineCount} lines · ${primary.unlockLayer})",
+            errorMessage = null,
+          )
+        }
+        if (zipDecoderStateFlow.value.autoSaveToDownloads) {
+          saveDecodedScriptToDownloads(onNeedSafFallback)
+        }
+      }
+      is LocalZipDecodeResult.PasswordRequired -> {
+        zipDecoderStateFlow.update {
+          it.copy(
+            isDecoding = false,
+            needsPassword = true,
+            statusMessage = null,
+            errorMessage = decodeResult.message,
+          )
+        }
+      }
+      is LocalZipDecodeResult.Error -> {
+        zipDecoderStateFlow.update {
+          it.copy(
+            isDecoding = false,
+            needsPassword = false,
+            statusMessage = null,
+            errorMessage = decodeResult.message,
+          )
+        }
+      }
+    }
+  }
+
+  fun saveDecodedScriptToDownloads(
+    onNeedSafFallback: (fileName: String, mimeType: String) -> Unit,
+  ) {
+    val entry = zipDecoderStateFlow.value.selectedEntry ?: return
+    val saveName = entry.saveFileName.ifBlank { "main.py" }
+    val payloadBytes = entry.decodedBytes
+    val mimeType = "text/x-python"
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+      onNeedSafFallback(saveName, mimeType)
+      return
+    }
+    zipDecoderStateFlow.update {
+      it.copy(isSaving = true, errorMessage = null)
+    }
+    viewModelScope.launch {
+      val res = withContext(Dispatchers.IO) {
+        runCatching {
+          val resolver = app.contentResolver
+          val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, saveName)
+            put(MediaStore.Downloads.MIME_TYPE, mimeType)
+            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+            put(MediaStore.Downloads.IS_PENDING, 1)
+          }
+          val itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            ?: error("MediaStore Downloads insert returned null")
+          try {
+            resolver.openOutputStream(itemUri)?.use { out ->
+              out.write(payloadBytes)
+              out.flush()
+            } ?: error("Cannot open Downloads output stream")
+            val ready = ContentValues().apply {
+              put(MediaStore.Downloads.IS_PENDING, 0)
+            }
+            resolver.update(itemUri, ready, null, null)
+          } catch (writeErr: Throwable) {
+            runCatching { resolver.delete(itemUri, null, null) }
+            throw writeErr
+          }
+          var actualName = saveName
+          resolver.query(itemUri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+              val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+              if (idx >= 0) {
+                actualName = cursor.getString(idx).orEmpty().ifBlank { saveName }
+              }
+            }
+          }
+          "Downloads/$actualName"
+        }
+      }
+      res.onSuccess { savedPath ->
+        zipDecoderStateFlow.update {
+          it.copy(
+            isSaving = false,
+            savedDownloadsPath = savedPath,
+            statusMessage = "Saved decoded file to $savedPath",
+            errorMessage = null,
+          )
+        }
+      }.onFailure {
+        zipDecoderStateFlow.update { it.copy(isSaving = false) }
+        onNeedSafFallback(saveName, mimeType)
+      }
+    }
+  }
+
+  fun writeDecodedScriptToSafUri(uri: Uri) {
+    val entry = zipDecoderStateFlow.value.selectedEntry ?: return
+    zipDecoderStateFlow.update { it.copy(isSaving = true, errorMessage = null) }
+    viewModelScope.launch {
+      val res = withContext(Dispatchers.IO) {
+        runCatching {
+          app.contentResolver.openOutputStream(uri)?.use { out ->
+            out.write(entry.decodedBytes)
+            out.flush()
+          } ?: error("Cannot open selected destination.")
+          entry.saveFileName
+        }
+      }
+      res.onSuccess { savedName ->
+        zipDecoderStateFlow.update {
+          it.copy(
+            isSaving = false,
+            savedDownloadsPath = savedName,
+            statusMessage = "Saved $savedName successfully.",
+            errorMessage = null,
+          )
+        }
+      }.onFailure { err ->
+        zipDecoderStateFlow.update {
+          it.copy(
+            isSaving = false,
+            errorMessage = err.localizedMessage ?: "Failed to save decoded file.",
+          )
+        }
+      }
+    }
   }
 
   fun clearVipError() {

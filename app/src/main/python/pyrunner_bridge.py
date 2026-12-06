@@ -977,10 +977,6 @@ def _extract_zip_into_ram(
                         auth_failed = True
                     raise
 
-                if _is_update_marker_filename(rel):
-                    link = _extract_update_link_from_text(data.decode("utf-8", errors="ignore"))
-                    if link:
-                        return ("UPDATE", link)
                 files_out[rel] = data
         return ("OK", None)
     except Exception:
@@ -1446,14 +1442,6 @@ def _fetch_and_unlock_in_memory(
                         if not rel or rel.startswith(".git"):
                             continue
                         base_lower = os.path.basename(rel).lower()
-                        if _is_update_marker_filename(base_lower):
-                            try:
-                                marker_text = outer_zf.read(info).decode("utf-8", errors="ignore")
-                                link = _extract_update_link_from_text(marker_text)
-                                if link:
-                                    return ("UPDATE", link)
-                            except Exception:
-                                pass
                         if base_lower == "requirements.txt" and root_req_bytes is None:
                             try:
                                 root_req_bytes = outer_zf.read(info)
@@ -2649,3 +2637,87 @@ def validate_python_syntax(source_text: str) -> str:
         return f"Syntax error on line {line_no}: {msg}"
     except Exception as exc:
         return str(exc) or "Invalid Python code"
+
+
+def decode_local_zip_bytes(raw_b64: str, password: str = "", app_key_hex: str = "") -> str:
+    """
+    Decode a local ZIP (including ZipCrypto/WinZip AES/nested ZIP) or locked container
+    (A9XBD, ARAPP501, ARLOCK01, PYLOCK01) in RAM and return JSON with all unlocked .py files.
+    """
+    try:
+        raw_bytes = base64.b64decode(raw_b64 or "")
+    except Exception:
+        return json.dumps({"status": "ERROR", "message": "Invalid base64 payload."})
+    if not raw_bytes:
+        return json.dumps({"status": "ERROR", "message": "Selected file is empty."})
+
+    app_key_bytes = b""
+    clean_hex = (app_key_hex or "").strip()
+    if len(clean_hex) == 64:
+        try:
+            app_key_bytes = bytes.fromhex(clean_hex)
+        except Exception:
+            app_key_bytes = b""
+
+    stop_evt = threading.Event()
+    files_out = {}
+    dirs_out = set()
+    pwd = (password or "").strip()
+
+    def _unpack_blob(blob: bytes, hint_name: str = "archive.zip"):
+        if blob.startswith(b"PK\x03\x04") or blob.startswith(b"PK\x05\x06"):
+            st, _ = _extract_zip_into_ram(blob, pwd, stop_evt, files_out, dirs_out)
+            return st
+        if app_key_bytes and _is_a9xbd_bytes(blob, app_key_bytes):
+            st, unlocked, orig = _unlock_a9xbd_bytes(blob, app_key_bytes)
+            if st != "OK" or unlocked is None:
+                return st
+            if unlocked.startswith(b"PK\x03\x04"):
+                st2, _ = _extract_zip_into_ram(unlocked, pwd, stop_evt, files_out, dirs_out)
+                return st2
+            clean_orig = os.path.basename((orig or "").replace("\\", "/").strip()) or "main.py"
+            files_out[clean_orig] = unlocked
+            return "OK"
+        if _is_arapp_bytes(blob) or _is_arlock_bytes(blob):
+            files_out[hint_name] = blob
+            return "OK"
+        if _is_arapp_py_script(blob) or _is_pylock_script(blob):
+            files_out["main.py"] = blob
+            return "OK"
+        return "ERROR"
+
+    st = _unpack_blob(raw_bytes)
+    if st != "OK":
+        return json.dumps({"status": st, "message": "Wrong or missing archive password." if st == "AUTH_ERROR" else "Unable to read ZIP archive."})
+
+    # Recursively expand nested .zip entries (up to 3 passes)
+    for _ in range(3):
+        nested_zips = [k for k, v in list(files_out.items()) if isinstance(v, (bytes, bytearray)) and (k.lower().endswith(".zip") or bytes(v).startswith(b"PK\x03\x04"))]
+        if not nested_zips:
+            break
+        for zk in nested_zips:
+            zbytes = files_out.pop(zk, None)
+            if not zbytes:
+                continue
+            nst, _ = _extract_zip_into_ram(bytes(zbytes), pwd, stop_evt, files_out, dirs_out)
+            if nst == "AUTH_ERROR":
+                return json.dumps({"status": "AUTH_ERROR", "message": "Nested ZIP requires a password."})
+
+    unlock_st = _unlock_pylock_entries_in_ram(files_out, pwd, app_key_bytes, dirs_out, stop_evt)
+    if unlock_st == "AUTH_ERROR":
+        return json.dumps({"status": "AUTH_ERROR", "message": "Encrypted script inside ZIP requires a password."})
+
+    entries = []
+    for rel, data in files_out.items():
+        if not isinstance(data, (bytes, bytearray)):
+            continue
+        if rel.lower().endswith(".py"):
+            entries.append({
+                "path": rel,
+                "name": os.path.basename(rel.replace("\\", "/")),
+                "content_b64": base64.b64encode(bytes(data)).decode("ascii"),
+                "size": len(data),
+            })
+
+    return json.dumps({"status": "OK", "entries": entries})
+

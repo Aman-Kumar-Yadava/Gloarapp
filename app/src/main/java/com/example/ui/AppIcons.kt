@@ -332,4 +332,18 @@ object AppIcons {
       "M4 19h6v-2H4v2ZM20 5H4v2h16V5ZM17 11H4v2h13.25c1.1 0 2 0.9 2 2s-0.9 2 -2 2H15v-2l-3 3l3 3v-2h2c2.21 0 4 -1.79 4 -4s-1.79 -4 -4 -4Z",
     )
   }
+  val FolderOpen: ImageVector by lazy {
+    vectorIcon(
+      "FolderOpen",
+      false,
+      "M20 6h-8l-2 -2H4c-1.1 0 -1.99 0.9 -1.99 2L2 18c0 1.1 0.9 2 2 2h16c1.1 0 2 -0.9 2 -2V8c0 -1.1 -0.9 -2 -2 -2ZM20 18H4V8h16v10Z",
+    )
+  }
+  val Download: ImageVector by lazy {
+    vectorIcon(
+      "Download",
+      false,
+      "M5 20h14v-2H5v2ZM19 9h-4V3H9v6H5l7 7l7 -7Z",
+    )
+  }
 }

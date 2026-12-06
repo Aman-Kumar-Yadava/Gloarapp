@@ -20,12 +20,26 @@ import com.example.security.NativeShieldBridge
 import com.example.service.PythonRunnerService
 import java.io.File
 import java.security.MessageDigest
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.ZipFile
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 object IntegrityGuard {
+
+  private val integrityExecutor = Executors.newSingleThreadExecutor { runnable ->
+    Thread(runnable, "IntegrityGuardWorker").apply { isDaemon = true }
+  }
+  private val asyncVerifyQueued = AtomicBoolean(false)
+
+  @Volatile private var cachedSigningCertSha256: String? = null
+  @Volatile private var cachedManifestVerified: Boolean = false
+  @Volatile private var cachedMainActivityVerified: Boolean = false
+  @Volatile private var cachedNativeShieldVerified: Boolean = false
+  @Volatile private var cachedApkZipVerified: Boolean = false
+  @Volatile private var cachedVaultBundleVerified: Boolean = false
 
   private const val SLOT_TAMPER_LOCK = "t_s5.bin"
   private const val TAMPER_NOTIF_CHANNEL_ID = "ariyan_security_lock_v5"
@@ -105,6 +119,7 @@ object IntegrityGuard {
   @Suppress("DEPRECATION")
   fun getSigningCertSha256(context: Context): String {
     if (isRobolectricHost()) return "robolectric"
+    cachedSigningCertSha256?.let { return it }
     return try {
       val appCtx = context.applicationContext
       val pm = appCtx.packageManager
@@ -121,7 +136,11 @@ object IntegrityGuard {
       }
       if (certs.isNullOrEmpty()) return ""
       val digest = MessageDigest.getInstance("SHA-256").digest(certs[0].toByteArray())
-      digest.joinToString("") { "%02x".format(it) }
+      val hex = digest.joinToString("") { "%02x".format(it) }
+      if (hex.length == 64) {
+        cachedSigningCertSha256 = hex
+      }
+      hex
     } catch (_: Throwable) {
       ""
     }
@@ -222,6 +241,12 @@ object IntegrityGuard {
     clearPendingTamperReport(context)
     _permanentLockReason.value = null
     crackNotifSentInProcess = false
+    cachedSigningCertSha256 = null
+    cachedManifestVerified = false
+    cachedMainActivityVerified = false
+    cachedNativeShieldVerified = false
+    cachedApkZipVerified = false
+    cachedVaultBundleVerified = false
   }
 
   internal fun clearServerSyncedLockOnUnblock(context: Context) {
@@ -309,12 +334,18 @@ object IntegrityGuard {
         }
       }
 
-      if (!verifyManifestComponents(pm, pkgName)) {
-        return "Unauthorized manifest components detected."
+      if (!cachedManifestVerified) {
+        if (!verifyManifestComponents(pm, pkgName)) {
+          return "Unauthorized manifest components detected."
+        }
+        cachedManifestVerified = true
       }
 
-      if (!verifyMainActivityStructure()) {
-        return "Modified MainActivity bytecode detected."
+      if (!cachedMainActivityVerified) {
+        if (!verifyMainActivityStructure()) {
+          return "Modified MainActivity bytecode detected."
+        }
+        cachedMainActivityVerified = true
       }
 
       if (activity != null && !verifyActivityViewTree(activity)) {
@@ -322,22 +353,31 @@ object IntegrityGuard {
       }
 
       if (!isRobolectricHost()) {
-        if (!NativeShieldBridge.verifyNativeShield(appCtx)) {
-          return "Native security shield or language integrity check failed."
+        if (!cachedNativeShieldVerified) {
+          if (!NativeShieldBridge.verifyNativeShield(appCtx)) {
+            return "Native security shield or language integrity check failed."
+          }
+          cachedNativeShieldVerified = true
         }
-        if (!verifyApkNativeAndLanguageClean(appCtx)) {
-          return "Unauthorized APK library, language, or bytecode injection detected."
+        if (!cachedApkZipVerified) {
+          if (!verifyApkNativeAndLanguageClean(appCtx)) {
+            return "Unauthorized APK library, language, or bytecode injection detected."
+          }
+          cachedApkZipVerified = true
         }
       }
 
-      val bundle = RuntimeVault.resolveVerifiedBundle(appCtx, pmLabel, pkgName)
-      if (
-        bundle == null ||
-        bundle.endpoints.size != 3 ||
-        bundle.sealedName.isEmpty() ||
-        bundle.sealedVipName.isEmpty()
-      ) {
-        return "Runtime vault signature verification failed."
+      if (!cachedVaultBundleVerified) {
+        val bundle = RuntimeVault.resolveVerifiedBundle(appCtx, pmLabel, pkgName)
+        if (
+          bundle == null ||
+          bundle.endpoints.size != 3 ||
+          bundle.sealedName.isEmpty() ||
+          bundle.sealedVipName.isEmpty()
+        ) {
+          return "Runtime vault signature verification failed."
+        }
+        cachedVaultBundleVerified = true
       }
       null
     } catch (_: Throwable) {
@@ -497,6 +537,27 @@ object IntegrityGuard {
     }
     triggerPermanentCrackBlock(context, failReason)
     return false
+  }
+
+  /**
+   * Non-blocking startup/resume integrity verification so heavy APK ZipFile scanning,
+   * JNI loading, PackageManager IPC, and AndroidKeyStore I/O never stall MainActivity's
+   * first frame (avoiding SurfaceSyncGroup 1000ms timeouts).
+   */
+  fun verifyOrExitAsync(context: Context, activity: Activity? = null) {
+    if (activity != null && !verifyActivityViewTree(activity)) {
+      triggerPermanentCrackBlock(context, "Injected UI overlay detected.")
+      return
+    }
+    val appCtx = context.applicationContext
+    if (!asyncVerifyQueued.compareAndSet(false, true)) return
+    integrityExecutor.execute {
+      try {
+        verifyOrExit(appCtx, null)
+      } finally {
+        asyncVerifyQueued.set(false)
+      }
+    }
   }
 
   fun triggerServerBanLock(context: Context, reason: String) {

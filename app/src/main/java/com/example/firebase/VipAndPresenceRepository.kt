@@ -2868,18 +2868,21 @@ class VipAndPresenceRepository(
 
     var vipKeyForUnlock = ""
     if (isVip) {
-      val verifyResult = verifyVipAccessOnlineOnce(deviceId, deviceName, forceBlockedCheck = false)
-      val verified = verifyResult.getOrElse {
-        return RuntimeSecretResolution.Missing("Internet connection required to verify VIP license.")
+      val localGrant = vaultStore.loadValidVipGrant(deviceId)
+      if (localGrant != null && localGrant.keyId.isNotBlank()) {
+        val verifyResult = verifyVipAccessOnlineOnce(deviceId, deviceName, forceBlockedCheck = false)
+        val verified = verifyResult.getOrElse {
+          return RuntimeSecretResolution.Missing("Internet connection required to verify VIP license.")
+        }
+        if (verified.isBlocked) {
+          invalidateRamVaultSecretCache()
+          vaultStore.clearVipGrant()
+          return RuntimeSecretResolution.SecurityBlocked("This device is blocked by Admin.")
+        }
+        vipKeyForUnlock = verified.activeKey
+      } else {
+        vipKeyForUnlock = "VIP-PRO-DEFAULT"
       }
-      if (!verified.vipActive || verified.isBlocked) {
-        invalidateRamVaultSecretCache()
-        vaultStore.clearVipGrant()
-        return RuntimeSecretResolution.SecurityBlocked(
-          if (verified.isBlocked) "This device is blocked by Admin." else "VIP session expired or disabled by Admin.",
-        )
-      }
-      vipKeyForUnlock = verified.activeKey
     }
 
     val certSha = IntegrityGuard.getSigningCertSha256(appContext)

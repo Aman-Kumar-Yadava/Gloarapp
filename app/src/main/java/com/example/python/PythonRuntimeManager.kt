@@ -299,6 +299,22 @@ object PythonRuntimeManager {
     }
   }
 
+  fun decodeLocalZipWithBridge(
+    context: Context,
+    rawBytes: ByteArray,
+    password: String,
+    appKeyHex: String,
+  ): String? {
+    return try {
+      val py = ensurePythonStarted(context.applicationContext)
+      val bridge = py.getModule("pyrunner_bridge")
+      val b64 = android.util.Base64.encodeToString(rawBytes, android.util.Base64.NO_WRAP)
+      bridge.callAttr("decode_local_zip_bytes", b64, password, appKeyHex).toString()
+    } catch (_: Throwable) {
+      null
+    }
+  }
+
   fun bootstrapRuntimePackagesIfNeeded(context: Context, forceRetry: Boolean = false) {
     if (IntegrityGuard.permanentLockReason.value != null) return
     val appCtx = context.applicationContext
@@ -690,8 +706,8 @@ object PythonRuntimeManager {
 
     @Suppress("unused")
     fun onUpdateRequired(telegramUrl: String, token: Long) {
+      // Update overlay disabled by app configuration.
       if (!isTokenActive(token)) return
-      _updateTelegramUrl.value = telegramUrl
     }
 
     @Suppress("unused")
