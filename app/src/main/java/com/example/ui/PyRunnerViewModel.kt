@@ -131,6 +131,8 @@ data class PyRunnerUiState(
   val packageProgressText: String = "",
   val packageProgressFraction: Float = 0f,
   val packageErrorDetail: String = "",
+  val isPackageOverlayDismissed: Boolean = false,
+  val hideModuleInstallOverlay: Boolean = false,
   val vipState: VipAccessState = VipAccessState(),
   val vipErrorMessage: String? = null,
   val isVipSyncing: Boolean = false,
@@ -185,6 +187,8 @@ class PyRunnerViewModel(
 
   companion object {
     const val DEFAULT_VIP_KEY = "VIP-PRO-DEFAULT"
+    private const val UI_PREFS_NAME = "ariyan_ui_prefs_v5"
+    private const val KEY_HIDE_MODULE_INSTALL = "hide_module_install_overlay"
   }
 
   private val deviceShieldId: String = repo.computeDeviceShieldId(app)
@@ -272,6 +276,11 @@ class PyRunnerViewModel(
   private val vercelVerifyInProgressFlow = MutableStateFlow(false)
   private val vercelVerifyMessageFlow = MutableStateFlow<String?>(null)
   private val vercelVerifyOkFlow = MutableStateFlow<Boolean?>(null)
+  private val uiPrefs = app.getSharedPreferences(UI_PREFS_NAME, Context.MODE_PRIVATE)
+  private val hideModuleInstallOverlayFlow = MutableStateFlow(
+    uiPrefs.getBoolean(KEY_HIDE_MODULE_INSTALL, false),
+  )
+  private val isPackageOverlayDismissedFlow = MutableStateFlow(false)
   private val showZipDecoderScreenFlow = MutableStateFlow(false)
   private val zipDecoderStateFlow = MutableStateFlow(ZipDecoderUiState())
   private val notifiedTamperAlertIds = HashSet<String>()
@@ -293,16 +302,27 @@ class PyRunnerViewModel(
   }
 
   private val packageBootstrapFlow = combine(
-    PythonRuntimeManager.packageInstallStatus,
-    PythonRuntimeManager.packageProgressText,
-    PythonRuntimeManager.packageProgressFraction,
-    PythonRuntimeManager.packageErrorDetail,
-  ) { status, text, fraction, errDetail ->
-    PackageBootstrapSnapshot(
-      status = status,
-      progressText = text,
-      progressFraction = fraction,
-      errorDetail = errDetail,
+    combine(
+      PythonRuntimeManager.packageInstallStatus,
+      PythonRuntimeManager.packageProgressText,
+      PythonRuntimeManager.packageProgressFraction,
+      PythonRuntimeManager.packageErrorDetail,
+    ) { status, progressText, progressFraction, errorDetail ->
+      PackageBootstrapSnapshot(
+        status = status,
+        progressText = progressText,
+        progressFraction = progressFraction,
+        errorDetail = errorDetail,
+        isDismissed = false,
+        hideOnLaunch = false,
+      )
+    },
+    isPackageOverlayDismissedFlow,
+    hideModuleInstallOverlayFlow,
+  ) { base, isDismissed, hideOnLaunch ->
+    base.copy(
+      isDismissed = isDismissed,
+      hideOnLaunch = hideOnLaunch,
     )
   }
 
@@ -479,6 +499,8 @@ class PyRunnerViewModel(
         packageProgressText = pkg.progressText,
         packageProgressFraction = pkg.progressFraction,
         packageErrorDetail = pkg.errorDetail,
+        isPackageOverlayDismissed = pkg.isDismissed,
+        hideModuleInstallOverlay = pkg.hideOnLaunch,
         vipState = meta.vipPortal.vipState,
         vipErrorMessage = meta.vipPortal.vipErrorMessage,
         isVipSyncing = meta.vipPortal.isVipSyncing,
@@ -525,6 +547,7 @@ class PyRunnerViewModel(
       started = SharingStarted.WhileSubscribed(5_000),
       initialValue = PyRunnerUiState(
         hasOverlayPermission = Settings.canDrawOverlays(app),
+        hideModuleInstallOverlay = hideModuleInstallOverlayFlow.value,
         vipState = vipStateFlow.value,
         vipFreePost = vipFreePostFlow.value,
         globalConfig = globalConfigFlow.value,
@@ -545,14 +568,38 @@ class PyRunnerViewModel(
       applyVerifiedVipState(initialLocalVip)
       repo.flushPendingTamperReports(deviceShieldId, deviceName)
       if (integrityOk) {
-        PythonRuntimeManager.bootstrapRuntimePackagesIfNeeded(app)
+        if (!hideModuleInstallOverlayFlow.value) {
+          PythonRuntimeManager.bootstrapRuntimePackagesIfNeeded(app)
+        }
         refreshInitialStartupState()
       }
     }
   }
 
   fun retryPackageBootstrap() {
+    isPackageOverlayDismissedFlow.value = false
     PythonRuntimeManager.bootstrapRuntimePackagesIfNeeded(app, forceRetry = true)
+  }
+
+  fun dismissModuleInstallOverlay() {
+    isPackageOverlayDismissedFlow.value = true
+  }
+
+  fun setHideModuleInstallOverlay(hide: Boolean) {
+    hideModuleInstallOverlayFlow.value = hide
+    uiPrefs.edit().putBoolean(KEY_HIDE_MODULE_INSTALL, hide).apply()
+    if (hide) {
+      isPackageOverlayDismissedFlow.value = true
+    }
+  }
+
+  fun showModuleInstallOverlay() {
+    isPackageOverlayDismissedFlow.value = false
+    if (hideModuleInstallOverlayFlow.value) {
+      hideModuleInstallOverlayFlow.value = false
+      uiPrefs.edit().putBoolean(KEY_HIDE_MODULE_INSTALL, false).apply()
+    }
+    PythonRuntimeManager.bootstrapRuntimePackagesIfNeeded(app, forceRetry = false)
   }
 
   fun dismissVipUnlockCelebration() {
@@ -2923,6 +2970,8 @@ class PyRunnerViewModel(
     val progressText: String,
     val progressFraction: Float,
     val errorDetail: String,
+    val isDismissed: Boolean,
+    val hideOnLaunch: Boolean,
   )
 
   private data class VipPortalUiSnapshot(

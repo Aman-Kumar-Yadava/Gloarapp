@@ -63,6 +63,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
@@ -78,6 +79,8 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -950,6 +953,8 @@ fun PyRunnerScreen() {
               onClearConsole = viewModel::clearConsole,
               onFloatClick = onFloatingButtonClick,
               onZipDecoderClick = viewModel::openZipDecoderScreen,
+              showModulesPill = state.packageInstallStatus != PackageInstallStatus.READY,
+              onModulesClick = viewModel::showModuleInstallOverlay,
             )
           }
 
@@ -1024,11 +1029,15 @@ fun PyRunnerScreen() {
     progressFraction = state.packageProgressFraction,
     progressText = state.packageProgressText,
     errorDetail = state.packageErrorDetail,
+    isDismissed = state.isPackageOverlayDismissed,
+    hideOnLaunch = state.hideModuleInstallOverlay,
     isVip = isVip,
     neonEdgeBrush = neonEdgeBrush,
     rgbSweepBrush = rgbSweepBrush,
     rgbAngle = rgbAngle,
     onRetry = viewModel::retryPackageBootstrap,
+    onDismiss = viewModel::dismissModuleInstallOverlay,
+    onToggleHideOnLaunch = viewModel::setHideModuleInstallOverlay,
   )
 
   VipUnlockCelebrationOverlay(
@@ -1046,15 +1055,21 @@ private fun ModuleInstallWingsOverlay(
   progressFraction: Float,
   progressText: String,
   errorDetail: String,
+  isDismissed: Boolean,
+  hideOnLaunch: Boolean,
   isVip: Boolean,
   neonEdgeBrush: Brush,
   rgbSweepBrush: Brush,
   rgbAngle: Float,
   onRetry: () -> Unit,
+  onDismiss: () -> Unit,
+  onToggleHideOnLaunch: (Boolean) -> Unit,
 ) {
-  val visible = status == PackageInstallStatus.CHECKING ||
-    status == PackageInstallStatus.INSTALLING ||
-    status == PackageInstallStatus.ERROR
+  val visible = !isDismissed &&
+    !hideOnLaunch &&
+    (status == PackageInstallStatus.CHECKING ||
+      status == PackageInstallStatus.INSTALLING ||
+      status == PackageInstallStatus.ERROR)
   val isError = status == PackageInstallStatus.ERROR
   val targetProgress = if (status == PackageInstallStatus.CHECKING) 0.08f else progressFraction.coerceIn(0.04f, 1f)
   val animatedProgress by animateFloatAsState(
@@ -1064,6 +1079,10 @@ private fun ModuleInstallWingsOverlay(
   )
   val pct = (animatedProgress * 100f).toInt().coerceIn(0, 100)
   val accentColor = if (isError) SignalCrimson else if (isVip) ImperialGoldBright else ElectricCyan
+
+  BackHandler(enabled = visible) {
+    onDismiss()
+  }
 
   AnimatedVisibility(
     visible = visible,
@@ -1101,140 +1120,215 @@ private fun ModuleInstallWingsOverlay(
           .widthIn(max = 420.dp)
           .testTag("package_install_banner"),
       ) {
-        Column(
-          modifier = Modifier
-            .fillMaxWidth()
-            .background(
-              Brush.verticalGradient(
-                colors = listOf(
-                  accentColor.copy(alpha = 0.12f),
-                  Color.Transparent,
-                  CyberViolet.copy(alpha = 0.08f),
+        Box(modifier = Modifier.fillMaxWidth()) {
+          Column(
+            modifier = Modifier
+              .fillMaxWidth()
+              .background(
+                Brush.verticalGradient(
+                  colors = listOf(
+                    accentColor.copy(alpha = 0.12f),
+                    Color.Transparent,
+                    CyberViolet.copy(alpha = 0.08f),
+                  ),
                 ),
-              ),
-            )
-            .padding(horizontal = 20.dp, vertical = 22.dp),
-          horizontalAlignment = Alignment.CenterHorizontally,
-          verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-          Surface(
-            color = accentColor.copy(alpha = 0.15f),
-            shape = RoundedCornerShape(999.dp),
-            border = BorderStroke(1.dp, accentColor.copy(alpha = 0.55f)),
+              )
+              .padding(horizontal = 20.dp, vertical = 22.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
           ) {
-            Text(
-              text = stringResource(R.string.pkg_overlay_badge),
-              style = MaterialTheme.typography.labelSmall.copy(
-                fontWeight = FontWeight.ExtraBold,
-                letterSpacing = 1.1.sp,
-                fontSize = 10.sp,
-              ),
-              color = accentColor,
-              modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
-            )
-          }
-
-          VipAnimatedWingsCrest(
-            isVipActive = !isError,
-            wingsEnabled = true,
-            rgbSweepBrush = rgbSweepBrush,
-            rgbAngle = rgbAngle,
-          )
-
-          Text(
-            text = if (isError) {
-              stringResource(R.string.pkg_overlay_error_title)
-            } else {
-              stringResource(R.string.pkg_overlay_title)
-            },
-            style = MaterialTheme.typography.titleMedium.copy(
-              fontWeight = FontWeight.ExtraBold,
-              fontSize = 17.sp,
-            ),
-            color = if (isError) SignalCrimson else Color(0xFFF8FAFC),
-            textAlign = TextAlign.Center,
-          )
-
-          Text(
-            text = if (isError) {
-              errorDetail.ifBlank { "Please check your internet connection and try again." }
-            } else {
-              stringResource(R.string.pkg_overlay_subtitle)
-            },
-            style = MaterialTheme.typography.bodySmall.copy(lineHeight = 18.sp),
-            color = Color(0xFFB6C4DB),
-            textAlign = TextAlign.Center,
-          )
-
-          if (!isError) {
-            Column(
-              modifier = Modifier.fillMaxWidth(),
-              verticalArrangement = Arrangement.spacedBy(7.dp),
+            Surface(
+              color = accentColor.copy(alpha = 0.15f),
+              shape = RoundedCornerShape(999.dp),
+              border = BorderStroke(1.dp, accentColor.copy(alpha = 0.55f)),
             ) {
-              Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-              ) {
-                Text(
-                  text = progressText.ifBlank { stringResource(R.string.pkg_installing_title) },
-                  fontFamily = JetBrainsMonoFamily,
-                  fontSize = 11.sp,
-                  fontWeight = FontWeight.Medium,
-                  color = ElectricCyan,
-                  maxLines = 1,
-                  overflow = TextOverflow.Ellipsis,
-                  modifier = Modifier.weight(1f),
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Surface(
-                  color = NeonEmerald.copy(alpha = 0.16f),
-                  shape = RoundedCornerShape(999.dp),
-                  border = BorderStroke(0.9.dp, NeonEmerald.copy(alpha = 0.6f)),
-                ) {
-                  Text(
-                    text = "$pct%",
-                    fontFamily = JetBrainsMonoFamily,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    color = NeonEmerald,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                  )
-                }
-              }
-
-              LinearProgressIndicator(
-                progress = { animatedProgress },
-                color = if (isVip) ImperialGoldBright else ElectricCyan,
-                trackColor = accentColor.copy(alpha = 0.16f),
-                modifier = Modifier
-                  .fillMaxWidth()
-                  .height(7.dp)
-                  .clip(RoundedCornerShape(999.dp)),
+              Text(
+                text = stringResource(R.string.pkg_overlay_badge),
+                style = MaterialTheme.typography.labelSmall.copy(
+                  fontWeight = FontWeight.ExtraBold,
+                  letterSpacing = 1.1.sp,
+                  fontSize = 10.sp,
+                ),
+                color = accentColor,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
               )
             }
-          } else {
+
+            VipAnimatedWingsCrest(
+              isVipActive = !isError,
+              wingsEnabled = true,
+              rgbSweepBrush = rgbSweepBrush,
+              rgbAngle = rgbAngle,
+            )
+
+            Text(
+              text = if (isError) {
+                stringResource(R.string.pkg_overlay_error_title)
+              } else {
+                stringResource(R.string.pkg_overlay_title)
+              },
+              style = MaterialTheme.typography.titleMedium.copy(
+                fontWeight = FontWeight.ExtraBold,
+                fontSize = 17.sp,
+              ),
+              color = if (isError) SignalCrimson else Color(0xFFF8FAFC),
+              textAlign = TextAlign.Center,
+            )
+
+            Text(
+              text = if (isError) {
+                errorDetail.ifBlank { "Please check your internet connection and try again." }
+              } else {
+                stringResource(R.string.pkg_overlay_subtitle)
+              },
+              style = MaterialTheme.typography.bodySmall.copy(lineHeight = 18.sp),
+              color = Color(0xFFB6C4DB),
+              textAlign = TextAlign.Center,
+            )
+
+            if (!isError) {
+              Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(7.dp),
+              ) {
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.SpaceBetween,
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  Text(
+                    text = progressText.ifBlank { stringResource(R.string.pkg_installing_title) },
+                    fontFamily = JetBrainsMonoFamily,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = ElectricCyan,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                  )
+                  Spacer(modifier = Modifier.width(8.dp))
+                  Surface(
+                    color = NeonEmerald.copy(alpha = 0.16f),
+                    shape = RoundedCornerShape(999.dp),
+                    border = BorderStroke(0.9.dp, NeonEmerald.copy(alpha = 0.6f)),
+                  ) {
+                    Text(
+                      text = "$pct%",
+                      fontFamily = JetBrainsMonoFamily,
+                      fontSize = 11.sp,
+                      fontWeight = FontWeight.ExtraBold,
+                      color = NeonEmerald,
+                      modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                    )
+                  }
+                }
+
+                LinearProgressIndicator(
+                  progress = { animatedProgress },
+                  color = if (isVip) ImperialGoldBright else ElectricCyan,
+                  trackColor = accentColor.copy(alpha = 0.16f),
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .height(7.dp)
+                    .clip(RoundedCornerShape(999.dp)),
+                )
+              }
+            } else {
+              OutlinedButton(
+                onClick = onRetry,
+                shape = RoundedCornerShape(999.dp),
+                border = BorderStroke(1.3.dp, NeonEmerald),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = NeonEmerald),
+                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 6.dp),
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .height(48.dp)
+                  .testTag("package_retry_button"),
+              ) {
+                Icon(
+                  imageVector = Icons.Default.Refresh,
+                  contentDescription = null,
+                  modifier = Modifier.size(16.dp),
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                  text = stringResource(R.string.pkg_installing_retry),
+                  style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                )
+              }
+            }
+
             OutlinedButton(
-              onClick = onRetry,
+              onClick = onDismiss,
               shape = RoundedCornerShape(999.dp),
-              border = BorderStroke(1.3.dp, NeonEmerald),
-              colors = ButtonDefaults.outlinedButtonColors(contentColor = NeonEmerald),
-              contentPadding = PaddingValues(horizontal = 20.dp, vertical = 6.dp),
+              border = BorderStroke(1.1.dp, ElectricCyan.copy(alpha = 0.72f)),
+              colors = ButtonDefaults.outlinedButtonColors(contentColor = ElectricCyan),
+              contentPadding = PaddingValues(horizontal = 18.dp, vertical = 6.dp),
               modifier = Modifier
                 .fillMaxWidth()
                 .height(48.dp)
-                .testTag("package_retry_button"),
+                .testTag("package_hide_button"),
             ) {
               Icon(
-                imageVector = Icons.Default.Refresh,
+                imageVector = AppIcons.VisibilityOff,
                 contentDescription = null,
                 modifier = Modifier.size(16.dp),
               )
               Spacer(modifier = Modifier.width(6.dp))
               Text(
-                text = stringResource(R.string.pkg_installing_retry),
+                text = stringResource(R.string.pkg_hide_and_browse),
                 style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
               )
+            }
+
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 2.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+              Text(
+                text = stringResource(R.string.pkg_hide_on_launch),
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                color = Color(0xFFB6C4DB),
+                modifier = Modifier.weight(1f),
+              )
+              Spacer(modifier = Modifier.width(8.dp))
+              Switch(
+                checked = hideOnLaunch,
+                onCheckedChange = onToggleHideOnLaunch,
+                colors = SwitchDefaults.colors(
+                  checkedThumbColor = OnRoyalGold,
+                  checkedTrackColor = RoyalGold,
+                ),
+                modifier = Modifier.testTag("package_hide_forever_switch"),
+              )
+            }
+          }
+
+          IconButton(
+            onClick = onDismiss,
+            modifier = Modifier
+              .align(Alignment.TopEnd)
+              .padding(6.dp)
+              .size(48.dp)
+              .testTag("package_overlay_close_button"),
+          ) {
+            Surface(
+              shape = CircleShape,
+              color = Color(0xFF141E36),
+              border = BorderStroke(1.dp, accentColor.copy(alpha = 0.55f)),
+              modifier = Modifier.size(32.dp),
+            ) {
+              Box(contentAlignment = Alignment.Center) {
+                Icon(
+                  imageVector = Icons.Default.Close,
+                  contentDescription = stringResource(R.string.cd_close_module_overlay),
+                  tint = Color(0xFFF8FAFC),
+                  modifier = Modifier.size(18.dp),
+                )
+              }
             }
           }
         }
@@ -1847,6 +1941,8 @@ private fun VipUltraCommandDeck(
   onClearConsole: () -> Unit,
   onFloatClick: () -> Unit,
   onZipDecoderClick: () -> Unit,
+  showModulesPill: Boolean,
+  onModulesClick: () -> Unit,
 ) {
   Surface(
     color = ObsidianGoldGlass,
@@ -1989,6 +2085,14 @@ private fun VipUltraCommandDeck(
             enabled = true,
             onClick = onZipDecoderClick,
           )
+          if (showModulesPill) {
+            VipMacroPill(
+              label = stringResource(R.string.pkg_modules_pill),
+              icon = AppIcons.Download,
+              enabled = true,
+              onClick = onModulesClick,
+            )
+          }
           if (allowFloatingWindow) {
             VipMacroPill(
               label = stringResource(R.string.floating_window),

@@ -156,4 +156,8 @@
     <string name="zip_decoder_copied">Decoded script copied to clipboard</string>
     <string name="cd_zip_decoder">Open Local ZIP Decoder</string>
     <string name="cd_back">Go back</string>
+    <string name="cd_close_module_overlay">Close and browse app</string>
+    <string name="pkg_hide_and_browse">Hide &amp; Browse App</string>
+    <string name="pkg_hide_on_launch">Hide module install on startup</string>
+    <string name="pkg_modules_pill">Modules</string>
 </resources>
